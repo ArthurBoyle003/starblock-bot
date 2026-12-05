@@ -12,7 +12,7 @@ from discord import app_commands
 # ==========================================
 # Configuration
 # ==========================================
-TOKEN = os.getenv("TOKEN", "").strip()
+TOKEN = os.getenv("REVIEW_TOKEN", "").strip()
 
 STAFF_ROLE_ID = 1571831874559418428
 NO_VOTE_ROLE_IDS: frozenset[int] = frozenset({
