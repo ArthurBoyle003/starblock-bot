@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import json
+import logging
 import os
 import random
 import re
@@ -7,6 +9,9 @@ import secrets
 import sqlite3
 import string
 import time
+from pathlib import Path
+from typing import Any
+
 import discord
 from discord import app_commands
 
@@ -35,6 +40,43 @@ SHOP_CHANNEL_ID = 1571835931546099763
 TOPUP_CHANNEL_ID = 1571835861677641748
 SUPPORT_CHANNEL_ID = 1571818022396498000
 ADMIN_ROLE_ID = 1578049931627724800
+
+# Staff Review Board Configuration
+STAFF_ROLE_ID = 1571831874559418428
+NO_VOTE_ROLE_IDS: frozenset[int] = frozenset({
+    1571831158566817822,
+    1571831874559418428,
+    1571833501873995817,
+})
+REVIEW_DATA_FILE = Path("review_data.json")
+
+STAR_FULL = "🌟"
+STAR_EMPTY = "・"
+BUTTON_EMOJI = "🌟"
+
+COLORS: tuple[int, ...] = (
+    0xF8BBD0,
+    0xCE93D8,
+    0x90CAF9,
+    0x80DEEA,
+    0xA5D6A7,
+    0xFFF59D,
+    0xFFCC80,
+    0xFFAB91,
+)
+
+MODAL_LABEL = "พวกเราอยากบอกทีมงานว่า"
+CARD_LABEL = "รีวิวคินค่าวา"
+HIDE_AFTER_CARD = 45
+HIDE_AFTER_LIST = 120
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("starblock_bot")
+
+_background_tasks: set[asyncio.Task[Any]] = set()
 
 MIN_TOPUP = 100
 MAX_REJECT_PER_TIER = 3
@@ -179,6 +221,343 @@ RP_REWARDS = [
 ]
 
 
+# ==========================================
+# Staff Review Board Helpers & Views
+# ==========================================
+def load_review_data() -> dict[str, dict[str, Any]]:
+    if not REVIEW_DATA_FILE.exists():
+        return {"sb": {}, "sr": {}}
+    try:
+        raw = json.loads(REVIEW_DATA_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"sb": {}, "sr": {}}
+        sb = raw.get("sb") if isinstance(raw.get("sb"), dict) else {}
+        sr = raw.get("sr") if isinstance(raw.get("sr"), dict) else {}
+        return {"sb": sb, "sr": sr}
+    except Exception:
+        logger.exception("Failed to load %s", REVIEW_DATA_FILE)
+        return {"sb": {}, "sr": {}}
+
+
+def save_review_data(data: dict[str, dict[str, Any]]) -> None:
+    tmp_path = REVIEW_DATA_FILE.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(REVIEW_DATA_FILE)
+
+
+def has_any_role(user: discord.abc.User, role_ids: frozenset[int]) -> bool:
+    if not isinstance(user, discord.Member):
+        return False
+    return any(role.id in role_ids for role in user.roles)
+
+
+def is_review_staff(user: discord.abc.User) -> bool:
+    return has_any_role(user, frozenset({STAFF_ROLE_ID}))
+
+
+def is_blocked_from_voting(user: discord.abc.User) -> bool:
+    return has_any_role(user, NO_VOTE_ROLE_IDS)
+
+
+async def resolve_review_user(
+    client: discord.Client, guild: discord.Guild | None, user_id: int
+) -> discord.User | discord.Member | None:
+    if guild is not None:
+        member = guild.get_member(user_id)
+        if member is not None:
+            return member
+    user = client.get_user(user_id)
+    if user is not None:
+        return user
+    try:
+        return await client.fetch_user(user_id)
+    except discord.HTTPException:
+        return None
+
+
+def schedule_ephemeral_delete(message: discord.Message, delay_seconds: int) -> None:
+    async def _runner() -> None:
+        try:
+            await asyncio.sleep(delay_seconds)
+            await message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    task = asyncio.create_task(_runner())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def format_review_rating(votes: dict[str, dict[str, Any]]) -> str:
+    if not votes:
+        return f"{STAR_EMPTY * 5} (0.0/5 • 0 รีวิว)"
+    scores = [int(v.get("stars", 0)) for v in votes.values() if isinstance(v, dict)]
+    if not scores:
+        return f"{STAR_EMPTY * 5} (0.0/5 • 0 รีวิว)"
+    avg = sum(scores) / len(scores)
+    filled = max(0, min(5, round(avg)))
+    stars = f"{STAR_FULL * filled}{STAR_EMPTY * (5 - filled)}"
+    return f"{stars} ({avg:.1f}/5 • {len(scores)} รีวิว)"
+
+
+def build_review_board_embed(
+    staff_user: discord.User | discord.Member | None,
+    board: dict[str, Any],
+    votes: dict[str, dict[str, Any]],
+) -> discord.Embed:
+    motto = str(board.get("motto", "")).strip() or "ยินดีให้บริการครับ"
+    color = board.get("color")
+    if not isinstance(color, int):
+        color = COLORS[0]
+
+    staff_name = staff_user.display_name if staff_user else "ทีมงาน"
+    avatar_url = staff_user.display_avatar.url if staff_user else None
+
+    embed = discord.Embed(
+        title=f"บอร์ดรีวิวของ {staff_name}",
+        description=f"“{motto}”",
+        color=color,
+    )
+    embed.add_field(
+        name="คะแนนเฉลี่ย",
+        value=format_review_rating(votes),
+        inline=False,
+    )
+    if avatar_url:
+        embed.set_thumbnail(url=avatar_url)
+    return embed
+
+
+def build_review_cards_embeds(
+    staff_id: int,
+    votes: dict[str, dict[str, Any]],
+    page: int,
+    per_page: int,
+) -> tuple[list[discord.Embed], int]:
+    entries = list(votes.items())
+    total_pages = max(1, (len(entries) + per_page - 1) // per_page)
+    safe_page = max(0, min(page, total_pages - 1))
+
+    if not entries:
+        empty_embed = discord.Embed(
+            title=CARD_LABEL,
+            description="ยังไม่มีรีวิวสำหรับทีมงานคนนี้",
+            color=COLORS[0],
+        )
+        empty_embed.set_footer(text=f"หน้า 1/1 • ทั้งหมด 0 รีวิว")
+        return [empty_embed], 1
+
+    start = safe_page * per_page
+    end = start + per_page
+    slice_entries = entries[start:end]
+
+    embeds: list[discord.Embed] = []
+    for idx, (voter_id_str, vote_obj) in enumerate(slice_entries, start=start + 1):
+        stars = int(vote_obj.get("stars", 0)) if isinstance(vote_obj, dict) else 0
+        comment = str(vote_obj.get("comment", "")).strip() if isinstance(vote_obj, dict) else ""
+        stars_clamped = max(0, min(5, stars))
+        star_display = f"{STAR_FULL * stars_clamped}{STAR_EMPTY * (5 - stars_clamped)} ({stars_clamped}/5)"
+
+        card = discord.Embed(
+            title=f"{CARD_LABEL} #{idx}",
+            description=comment if comment else "*ไม่มีข้อความเพิ่มเติม*",
+            color=COLORS[(idx - 1) % len(COLORS)],
+        )
+        card.add_field(name="คะแนน", value=star_display, inline=True)
+        card.add_field(name="ผู้รีวิว", value=f"<@{voter_id_str}>", inline=True)
+        card.set_footer(text=f"หน้า {safe_page + 1}/{total_pages} • ทีมงาน ID: {staff_id}")
+        embeds.append(card)
+
+    return embeds, total_pages
+
+
+class FeedbackModal(discord.ui.Modal):
+    def __init__(self, staff_id: int, stars: int, board_message: discord.Message | None) -> None:
+        super().__init__(title=f"ให้คะแนน {stars} ดาว")
+        self.staff_id = staff_id
+        self.stars = stars
+        self.board_message = board_message
+
+        self.comment_input = discord.ui.TextInput(
+            label=MODAL_LABEL,
+            style=discord.TextStyle.paragraph,
+            placeholder="พิมพ์รีวิวหรือข้อเสนอแนะของคุณ...",
+            required=False,
+            max_length=500,
+        )
+        self.add_item(self.comment_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if is_blocked_from_voting(interaction.user):
+            await interaction.response.send_message(
+                "คุณไม่มีสิทธิ์โหวตในบอร์ดรีวิว",
+                ephemeral=True,
+            )
+            return
+
+        comment = (self.comment_input.value or "").strip()
+        staff_key = str(self.staff_id)
+        voter_key = str(interaction.user.id)
+
+        data = load_review_data()
+        board = data["sb"].get(staff_key)
+        if not isinstance(board, dict):
+            board = {"motto": "ยินดีให้บริการครับ", "color": COLORS[0]}
+            data["sb"][staff_key] = board
+
+        staff_votes = data["sr"].setdefault(staff_key, {})
+        if not isinstance(staff_votes, dict):
+            staff_votes = {}
+            data["sr"][staff_key] = staff_votes
+
+        staff_votes[voter_key] = {
+            "stars": self.stars,
+            "comment": comment,
+            "updated_at": int(time.time()),
+        }
+        save_review_data(data)
+
+        target_msg = self.board_message or interaction.message
+        if target_msg is not None:
+            try:
+                staff_user = await resolve_review_user(interaction.client, interaction.guild, self.staff_id)
+                updated_embed = build_review_board_embed(staff_user, board, staff_votes)
+                await target_msg.edit(embed=updated_embed, view=build_review_board_view(self.staff_id))
+            except discord.HTTPException:
+                logger.warning("Failed to update board message %s", target_msg.id)
+
+        await interaction.response.send_message(
+            f"บันทึกรีวิว {self.stars} ดาวเรียบร้อยแล้ว",
+            ephemeral=True,
+        )
+
+
+class ReviewPager(discord.ui.View):
+    PER_PAGE = 3
+
+    def __init__(self, staff_id: int, votes: dict[str, dict[str, Any]], page: int = 0) -> None:
+        super().__init__(timeout=180)
+        self.staff_id = staff_id
+        self.votes = votes
+        self.page = page
+        self._sync_buttons()
+
+    def _total_pages(self) -> int:
+        return max(1, (len(self.votes) + self.PER_PAGE - 1) // self.PER_PAGE)
+
+    def _sync_buttons(self) -> None:
+        total = self._total_pages()
+        self.page = max(0, min(self.page, total - 1))
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= total - 1
+
+    @discord.ui.button(label="ก่อนหน้า", style=discord.ButtonStyle.secondary)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page = max(0, self.page - 1)
+        self._sync_buttons()
+        embeds, _ = build_review_cards_embeds(self.staff_id, self.votes, self.page, self.PER_PAGE)
+        await interaction.response.edit_message(embeds=embeds, view=self)
+
+    @discord.ui.button(label="ถัดไป", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        total = self._total_pages()
+        self.page = min(total - 1, self.page + 1)
+        self._sync_buttons()
+        embeds, _ = build_review_cards_embeds(self.staff_id, self.votes, self.page, self.PER_PAGE)
+        await interaction.response.edit_message(embeds=embeds, view=self)
+
+
+class RateButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rate:(?P<staff_id>\d+):(?P<stars>[1-5])"):
+    def __init__(self, staff_id: int, stars: int) -> None:
+        self.staff_id = staff_id
+        self.stars = stars
+        super().__init__(
+            discord.ui.Button(
+                label=f"{stars} ดาว",
+                emoji=BUTTON_EMOJI,
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"rate:{staff_id}:{stars}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "RateButton":
+        return cls(staff_id=int(match.group("staff_id")), stars=int(match.group("stars")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if is_blocked_from_voting(interaction.user):
+            await interaction.response.send_message(
+                "คุณไม่มีสิทธิ์โหวตในบอร์ดรีวิว",
+                ephemeral=True,
+            )
+            return
+
+        modal = FeedbackModal(
+            staff_id=self.staff_id,
+            stars=self.stars,
+            board_message=interaction.message,
+        )
+        await interaction.response.send_modal(modal)
+
+
+class ViewReviewsButton(discord.ui.DynamicItem[discord.ui.Button], template=r"reviews:(?P<staff_id>\d+)"):
+    def __init__(self, staff_id: int) -> None:
+        self.staff_id = staff_id
+        super().__init__(
+            discord.ui.Button(
+                label="ดูรีวิวทั้งหมด",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"reviews:{staff_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "ViewReviewsButton":
+        return cls(staff_id=int(match.group("staff_id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        data = load_review_data()
+        staff_votes = data["sr"].get(str(self.staff_id), {})
+        if not isinstance(staff_votes, dict):
+            staff_votes = {}
+
+        embeds, _ = build_review_cards_embeds(
+            staff_id=self.staff_id,
+            votes=staff_votes,
+            page=0,
+            per_page=ReviewPager.PER_PAGE,
+        )
+        pager = ReviewPager(staff_id=self.staff_id, votes=staff_votes, page=0)
+        await interaction.response.send_message(embeds=embeds, view=pager, ephemeral=True)
+
+        try:
+            msg = await interaction.original_response()
+            schedule_ephemeral_delete(msg, HIDE_AFTER_LIST)
+        except discord.HTTPException:
+            pass
+
+
+def build_review_board_view(staff_id: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    for stars in range(1, 6):
+        view.add_item(RateButton(staff_id=staff_id, stars=stars))
+    view.add_item(ViewReviewsButton(staff_id=staff_id))
+    return view
+
+
+# ==========================================
+# Shop / Topup / Gacha Helpers & Views
+# ==========================================
 def get_gif_for_step(base_rolls: int, step_index: int) -> str:
     if base_rolls >= 5 and step_index == 1:
         return ROLL_5_GIF_URL
@@ -1474,6 +1853,7 @@ class StarblockBot(discord.Client):
         self.add_view(RpShopView())
         self.add_view(RpGachaView())
         self.add_view(ClaimCodeView())
+        self.add_dynamic_items(RateButton, ViewReviewsButton)
         await self.tree.sync()
 
     async def on_ready(self):
@@ -1531,6 +1911,51 @@ class StarblockBot(discord.Client):
 
 
 bot = StarblockBot()
+
+
+@bot.tree.command(name="reviewboard", description="Post or refresh your staff review board (one board per staff)")
+@app_commands.describe(motto="Motto displayed on the review board.")
+async def reviewboard(interaction: discord.Interaction, motto: str) -> None:
+    if not is_review_staff(interaction.user):
+        await interaction.response.send_message(
+            "เฉพาะทีมงานเท่านั้นนะ",
+            ephemeral=True,
+        )
+        return
+
+    if interaction.channel is None or not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message(
+            "Cannot post review board in this channel.",
+            ephemeral=True,
+        )
+        return
+
+    data = load_review_data()
+    staff_key = str(interaction.user.id)
+    board = data["sb"].get(staff_key)
+
+    if isinstance(board, dict):
+        board["motto"] = motto
+    else:
+        board = {
+            "motto": motto,
+            "color": random.choice(COLORS),
+        }
+        data["sb"][staff_key] = board
+
+    save_review_data(data)
+    votes = data["sr"].get(staff_key, {})
+    if not isinstance(votes, dict):
+        votes = {}
+
+    await interaction.response.send_message(
+        "✅ โพสต์หรืออัปเดตบอร์ดเรียบร้อยแล้ว",
+        ephemeral=True,
+    )
+    await interaction.channel.send(
+        embed=build_review_board_embed(interaction.user, board, votes),
+        view=build_review_board_view(interaction.user.id),
+    )
 
 
 @bot.tree.command(name="unblock_topup", description="ปลดล็อกและล้างประวัติโทษเติมเงินให้ผู้เล่น")
